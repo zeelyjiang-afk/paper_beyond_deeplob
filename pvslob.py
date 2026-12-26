@@ -29,12 +29,14 @@ parser.add_argument("--num-layers", type=int,   default=2)
 parser.add_argument("--num-heads",  type=int,   default=4)
 parser.add_argument("--seed",       type=int,   default=42)
 parser.add_argument("--k-index",    type=int,   default=4, choices=[0, 1, 2, 3, 4])
+parser.add_argument("--embargo",    type=int,   default=100,
+                    help="Embargo gap between train and val (default 100 prevents 1-step label overlap at k=100; pass 99 to match legacy paper runs)")
 args = parser.parse_args()
 
 DEVICE   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 SEQ_SIZE = 100; K_INDEX = args.k_index; N_FEATS = 144; N_CLASSES = 3
 K_RAW = {0: 10, 1: 20, 2: 30, 3: 50, 4: 100}
-EMBARGO  = SEQ_SIZE - 1
+EMBARGO  = args.embargo
 NORM     = "ZScore"
 PREFIX   = "BenchmarkDatasets/NoAuction/1.NoAuction_Zscore/"
 TRAIN_F  = PREFIX + "NoAuction_Zscore_Training/Train_Dst_NoAuction_ZScore_CF_7.txt"
@@ -101,7 +103,8 @@ class BiN(nn.Module):
         if self.y2[0] < 0: nn.init.constant_(self.y2, 0.01)
         dev = x.device
         T2  = torch.ones(self.d_time, 1, device=dev)
-        x2  = x.mean(2, keepdim=True); std2 = x.std(2, keepdim=True); std2[std2 < 1e-4] = 1
+        x2  = x.mean(2, keepdim=True); std2 = x.std(2, keepdim=True)
+        std2 = torch.where(std2 < 1e-4, torch.ones_like(std2), std2)
         X2  = (self.l2 @ T2.T) * ((x - x2 @ T2.T) / (std2 @ T2.T)) + (self.B2 @ T2.T)
         T1  = torch.ones(self.d_feat, 1, device=dev)
         X1  = (T1 @ self.l1.T) * ((x - x.mean(1, keepdim=True)) /
@@ -171,13 +174,14 @@ class PVSTLOB(nn.Module):
         return x
 
 def evaluate(model, loader, criterion):
-    model.eval(); losses, preds, targets = [], [], []
+    model.eval(); total_loss, total_n = 0.0, 0; preds, targets = [], []
     with torch.no_grad():
         for x, y in loader:
             x, y = x.to(DEVICE), y.to(DEVICE)
-            logits = model(x); losses.append(criterion(logits, y).item())
+            logits = model(x); bs = y.size(0)
+            total_loss += criterion(logits, y).item() * bs; total_n += bs
             preds.extend(logits.argmax(1).cpu().tolist()); targets.extend(y.cpu().tolist())
-    return {"loss": float(np.mean(losses)),
+    return {"loss": float(total_loss / total_n),
             "accuracy": float(accuracy_score(targets, preds)),
             "macro_f1": float(f1_score(targets, preds, average="macro", zero_division=0)),
             "report": classification_report(targets, preds, labels=[0,1,2],
@@ -213,6 +217,9 @@ def train(model, tr_dl, vl_dl, te_dl):
     crit = nn.CrossEntropyLoss()
     opt  = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-8, weight_decay=1e-4)
     best_f1, best_state, best_ep, history = -1.0, None, -1, []
+    out_dir = os.path.dirname(args.out)
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    prefix = args.out[:-5] if args.out.endswith(".json") else args.out
     print(f"\n{'='*65}\nPVSLOB | {NORM} | K_INDEX={K_INDEX} (k={K_RAW[K_INDEX]}) | lr={args.lr} | N_FEATS={N_FEATS}")
     print(f"Params: {sum(p.numel() for p in model.parameters()):,}\n{'='*65}")
     for ep in range(1, args.epochs+1):
@@ -224,7 +231,9 @@ def train(model, tr_dl, vl_dl, te_dl):
             bs = y.size(0); tl += loss.item()*bs; tn += bs; tc += (logits.argmax(1)==y).sum().item()
         vm = evaluate(model, vl_dl, crit)
         is_best = vm["macro_f1"] > best_f1
-        if is_best: best_f1 = vm["macro_f1"]; best_ep = ep; best_state = copy.deepcopy(model.state_dict())
+        if is_best:
+            best_f1 = vm["macro_f1"]; best_ep = ep; best_state = copy.deepcopy(model.state_dict())
+            torch.save(best_state, prefix + "_best.pt")
         history.append({"epoch":ep,"train_loss":tl/tn,"train_acc":tc/tn,
                          "val_loss":vm["loss"],"val_acc":vm["accuracy"],"val_f1":vm["macro_f1"]})
         print(f"Ep {ep:03d} | loss={tl/tn:.4f} acc={tc/tn:.4f} | val_acc={vm['accuracy']:.4f} "
@@ -240,16 +249,19 @@ def main():
     tr_dl, vl_dl, te_dl = make_loaders(tr, vl, tests)
     model = PVSTLOB(args.hidden_dim, args.num_layers, SEQ_SIZE, args.num_heads).to(DEVICE)
     history, best_ep, best_f1, tm = train(model, tr_dl, vl_dl, te_dl)
-    prefix = args.out.replace(".json","")
+    out_dir = os.path.dirname(args.out)
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    prefix = args.out[:-5] if args.out.endswith(".json") else args.out
     results = {"model":"PVSLOB","norm":NORM,"k_index":K_INDEX,"k_raw":K_RAW[K_INDEX],
-               "n_feats":N_FEATS,
-               "protocol":"CF_7 train/val (embargo=99), Test CF_7+CF_8+CF_9 (3-day, paper Setup 2)",
+               "n_feats":N_FEATS,"n_params":sum(p.numel() for p in model.parameters()),
+               "protocol":f"CF_7 train/val (embargo={EMBARGO}), Test CF_7+CF_8+CF_9 (3-day, paper Setup 2)",
                "hyperparams":{"epochs":args.epochs,"batch_size":args.batch_size,
                               "lr":args.lr,"hidden_dim":args.hidden_dim,
-                              "num_layers":args.num_layers,"seq_size":SEQ_SIZE,"seed":args.seed},
+                              "num_layers":args.num_layers,"num_heads":args.num_heads,
+                              "seq_size":SEQ_SIZE,"seed":args.seed,"embargo":EMBARGO},
                "best_epoch":best_ep,"best_val_f1":best_f1,"test":tm,"history":history}
     with open(args.out,"w") as f: json.dump(results, f, indent=2)
     save_plots(history, tm, prefix)
-    print(f"\nSaved → {args.out}  |  acc={tm['accuracy']:.4f}  macro-F1={tm['macro_f1']:.4f}")
+    print(f"\nSaved → {args.out}  |  {prefix}_best.pt  |  acc={tm['accuracy']:.4f}  macro-F1={tm['macro_f1']:.4f}")
 
 if __name__ == "__main__": main()

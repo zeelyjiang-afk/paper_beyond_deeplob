@@ -11,8 +11,8 @@ Architecture:
   4. Additive fusion: fused = cat([p_attn, v_attn], dim=-1) + proj_deriv(d)   # shape: (B,T,144)
   5. Embedding layer + learnable positional encoding
   6. Alternating TransformerLayers:
-       even layers: attend over hidden_dim (feature dimension)
-       odd  layers: attend over seq_size   (time dimension)
+       even layers: attend over seq_size   (time dimension)
+       odd  layers: attend over hidden_dim (feature dimension)
        Last pair: dimension // 4 (bottleneck)
   7. Flatten → FC head → 3 classes
   8. EMA (ExponentialMovingAverage, decay=0.999) applied during evaluation
@@ -64,11 +64,13 @@ parser.add_argument("--hidden-dim", type=int,   default=144)
 parser.add_argument("--num-layers", type=int,   default=2)
 parser.add_argument("--num-heads",  type=int,   default=4)
 parser.add_argument("--patience",   type=int,   default=20)
-parser.add_argument("--k-index",    type=int,   default=4,
+parser.add_argument("--k-index",    type=int,   default=4, choices=[0, 1, 2, 3, 4],
                     help="0=k10, 1=k20, 2=k30, 3=k50, 4=k100")
+parser.add_argument("--embargo",    type=int,   default=100,
+                    help="Embargo gap between train and val (default 100 prevents 1-step label overlap at k=100; pass 99 to match legacy paper runs)")
 parser.add_argument("--no-ema",     action="store_true", help="Disable EMA even if available")
 parser.add_argument("--no-crossattn", action="store_true",
-                    help="Skip CrossAttentionFusion (matches pvslob_zscore_fixed.py exactly)")
+                    help="Skip CrossAttentionFusion (retains per-stream projections and additive derived fusion, unlike pvslob.py's direct concatenation)")
 parser.add_argument("--seed",       type=int,   default=42)
 args = parser.parse_args()
 
@@ -85,9 +87,11 @@ if args.out is None:
 
 DEVICE    = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 SEQ_SIZE  = 100; K_INDEX = args.k_index; N_FEATS = 144; N_CLASSES = 3
-EMBARGO   = SEQ_SIZE - 1
+K_RAW     = {0: 10, 1: 20, 2: 30, 3: 50, 4: 100}
+EMBARGO   = args.embargo
 
-PREFIX   = f"BenchmarkDatasets/NoAuction/1.NoAuction_{NORM}/"
+NORM_PREFIX = {"Zscore": "1.NoAuction_Zscore", "DecPre": "3.NoAuction_DecPre"}[NORM]
+PREFIX   = f"BenchmarkDatasets/NoAuction/{NORM_PREFIX}/"
 NORM_DIR = "ZScore" if NORM == "Zscore" else NORM
 TRAIN_F  = PREFIX + f"NoAuction_{NORM}_Training/Train_Dst_NoAuction_{NORM_DIR}_CF_7.txt"
 TEST_FS  = [PREFIX + f"NoAuction_{NORM}_Testing/Test_Dst_NoAuction_{NORM_DIR}_CF_{i}.txt"
@@ -159,7 +163,8 @@ class BiN(nn.Module):
         if self.y2[0] < 0: nn.init.constant_(self.y2, 0.01)
         dev = x.device
         T2  = torch.ones(self.d_time, 1, device=dev)
-        x2  = x.mean(2, keepdim=True); std2 = x.std(2, keepdim=True); std2[std2 < 1e-4] = 1
+        x2  = x.mean(2, keepdim=True); std2 = x.std(2, keepdim=True)
+        std2 = torch.where(std2 < 1e-4, torch.ones_like(std2), std2)
         X2  = (self.l2 @ T2.T) * ((x - x2 @ T2.T) / (std2 @ T2.T)) + (self.B2 @ T2.T)
         T1  = torch.ones(self.d_feat, 1, device=dev)
         X1  = (T1 @ self.l1.T) * ((x - x.mean(1, keepdim=True)) /
@@ -294,15 +299,16 @@ class PVSTLOBv3(nn.Module):
 
 # ── Training ──────────────────────────────────────────────────────────────────
 def evaluate(model, loader, criterion, ema=None):
-    model.eval(); losses, preds, targets = [], [], []
+    model.eval(); total_loss, total_n = 0.0, 0; preds, targets = [], []
     ctx = ema.average_parameters() if ema is not None else torch.no_grad()
     with ctx:
         with torch.no_grad():
             for x, y in loader:
                 x, y = x.to(DEVICE), y.to(DEVICE)
-                logits = model(x); losses.append(criterion(logits, y).item())
+                logits = model(x); bs = y.size(0)
+                total_loss += criterion(logits, y).item() * bs; total_n += bs
                 preds.extend(logits.argmax(1).cpu().tolist()); targets.extend(y.cpu().tolist())
-    return {"loss": float(np.mean(losses)),
+    return {"loss": float(total_loss / total_n),
             "accuracy": float(accuracy_score(targets, preds)),
             "macro_f1": float(f1_score(targets, preds, average="macro", zero_division=0)),
             "report": classification_report(targets, preds, labels=[0,1,2],
@@ -321,17 +327,27 @@ def save_plots(history, test_metrics, prefix):
     plt.xlabel("Epoch"); plt.ylabel("Macro F1"); plt.title("Val F1"); plt.legend(); plt.grid(True)
     plt.tight_layout(); plt.savefig(prefix + "_loss.png", dpi=150); plt.close()
     f1s = [test_metrics["report"][c]["f1-score"] for c in CLASS_NAMES]
+    plt.figure(figsize=(6,4))
     bars = plt.bar(CLASS_NAMES, f1s, color=["#2ecc71","#3498db","#e74c3c"])
     for b, v in zip(bars, f1s): plt.text(b.get_x()+b.get_width()/2, v+0.005, f"{v:.3f}", ha="center")
     plt.ylim(0,1.05); plt.ylabel("F1"); plt.title("Per-class F1"); plt.grid(axis="y")
     plt.tight_layout(); plt.savefig(prefix + "_f1.png", dpi=150); plt.close()
+    cm = np.array(test_metrics["confusion_matrix"])
+    plt.figure(figsize=(5,4)); plt.imshow(cm, cmap="Blues"); plt.colorbar()
+    for i in range(3):
+        for j in range(3): plt.text(j, i, str(cm[i,j]), ha="center", va="center", fontsize=11)
+    plt.xticks([0,1,2], CLASS_NAMES); plt.yticks([0,1,2], CLASS_NAMES)
+    plt.xlabel("Predicted"); plt.ylabel("True"); plt.title("Confusion Matrix")
+    plt.tight_layout(); plt.savefig(prefix + "_confusion.png", dpi=150); plt.close()
 
 def train(model, tr_dl, vl_dl, te_dl):
     crit = nn.CrossEntropyLoss()
     opt  = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-8, weight_decay=1e-4)
     ema  = ExponentialMovingAverage(model.parameters(), decay=0.999) if USE_EMA else None
     best_f1, best_state, best_ep, history = -1.0, None, -1, []
-    prefix = args.out.replace(".json","")
+    out_dir = os.path.dirname(args.out)
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    prefix = args.out[:-5] if args.out.endswith(".json") else args.out
     xattn_str = "+CrossAttn" if USE_CROSSATTN else ""
     ema_str   = "+EMA" if USE_EMA else ""
     print(f"\n{'='*70}\nV3 BiN+Transformer{xattn_str}{ema_str} | {NORM} | k_index={K_INDEX} | lr={args.lr}")
@@ -349,8 +365,12 @@ def train(model, tr_dl, vl_dl, te_dl):
         is_best = vm["macro_f1"] > best_f1
         if is_best:
             best_f1 = vm["macro_f1"]; best_ep = ep
-            best_state = copy.deepcopy(model.state_dict())
-            torch.save(best_state, prefix + "_best.pt")   # mid-training checkpoint
+            if ema is not None:
+                with ema.average_parameters():
+                    best_state = copy.deepcopy(model.state_dict())
+            else:
+                best_state = copy.deepcopy(model.state_dict())
+            torch.save(best_state, prefix + "_best.pt")   # mid-training checkpoint (EMA weights if EMA enabled)
             patience_ctr = 0
         else:
             patience_ctr += 1
@@ -361,7 +381,7 @@ def train(model, tr_dl, vl_dl, te_dl):
         if patience_ctr >= args.patience:
             print(f"Early stop at epoch {ep}"); break
     model.load_state_dict(best_state)
-    tm = evaluate(model, te_dl, crit, ema=ema)
+    tm = evaluate(model, te_dl, crit, ema=None)
     print(f"\nBEST ep={best_ep} val_f1={best_f1:.4f} | TEST acc={tm['accuracy']:.4f} F1={tm['macro_f1']:.4f}")
     return history, best_ep, best_f1, tm
 
@@ -372,18 +392,22 @@ def main():
     model = PVSTLOBv3(args.hidden_dim, args.num_layers, SEQ_SIZE, args.num_heads,
                       use_crossattn=USE_CROSSATTN).to(DEVICE)
     history, best_ep, best_f1, tm = train(model, tr_dl, vl_dl, te_dl)
-    prefix = args.out.replace(".json","")
+    out_dir = os.path.dirname(args.out)
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    prefix = args.out[:-5] if args.out.endswith(".json") else args.out
     results = {"model":"PVSTLOBv3","variant":"v3_bin_transformer",
                "use_crossattn":USE_CROSSATTN,"use_ema":USE_EMA,
-               "norm":NORM,"k_index":K_INDEX,
-               "protocol":"CF_7 train/val, Test CF_7+CF_8+CF_9 (3-day)",
+               "norm":NORM,"k_index":K_INDEX,"k_raw":K_RAW[K_INDEX],"n_feats":N_FEATS,
+               "n_params":sum(p.numel() for p in model.parameters()),
+               "protocol":f"CF_7 train/val (embargo={EMBARGO}), Test CF_7+CF_8+CF_9 (3-day, paper Setup 2)",
                "hyperparams":{"epochs":args.epochs,"batch_size":args.batch_size,
                               "lr":args.lr,"hidden_dim":args.hidden_dim,
                               "num_layers":args.num_layers,"num_heads":args.num_heads,
-                              "patience":args.patience,"seq_size":SEQ_SIZE,"seed":args.seed},
+                              "patience":args.patience,"seq_size":SEQ_SIZE,"seed":args.seed,
+                              "embargo":EMBARGO},
                "best_epoch":best_ep,"best_val_f1":best_f1,"test":tm,"history":history}
     with open(args.out,"w") as f: json.dump(results, f, indent=2)
     save_plots(history, tm, prefix)
-    print(f"\nSaved → {args.out}  |  macro-F1={tm['macro_f1']:.4f}")
+    print(f"\nSaved → {args.out}  |  {prefix}_best.pt  |  macro-F1={tm['macro_f1']:.4f}")
 
 if __name__ == "__main__": main()

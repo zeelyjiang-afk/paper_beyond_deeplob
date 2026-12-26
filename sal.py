@@ -151,8 +151,9 @@ class SparseAttention(nn.Module):
         V = self.v(x).view(B, N, H, Dh).transpose(1, 2)
         scores = (Q @ K.transpose(-2, -1)) / (Dh ** 0.5)
         k = min(self.top_k, N)
-        topk_vals, _ = scores.topk(k, dim=-1)
-        scores = scores.masked_fill(scores < topk_vals[..., -1].unsqueeze(-1), float('-inf'))
+        _, topk_idx = scores.topk(k, dim=-1)
+        keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, topk_idx, True)
+        scores = scores.masked_fill(~keep, float('-inf'))
         attn = torch.nan_to_num(F.softmax(scores, dim=-1))
         out  = (attn @ V).transpose(1, 2).contiguous().view(B, N, D)
         return self.norm(self.out(out) + x)  # residual + LN
@@ -170,6 +171,7 @@ class SAL(nn.Module):
         self.backbone = Backbone(conv=32)
         d = 192  # 32-filter backbone, fixed for all non-DeepLOB models
         assert d % args.n_heads == 0, "n-heads must divide d_model=192"
+        assert args.top_k >= 1, "top-k must be >= 1"
         self.attns    = nn.ModuleList([SparseAttention(d, n_heads=args.n_heads, top_k=args.top_k)
                                        for _ in range(args.n_layers)])
         self.lstm     = nn.LSTM(d, 64, num_layers=1, batch_first=True)
@@ -184,13 +186,14 @@ class SAL(nn.Module):
         return self.fc(self.drop(h[:, -1]))
 
 def evaluate(model, loader, criterion):
-    model.eval(); losses, preds, targets = [], [], []
+    model.eval(); total_loss, total_n = 0.0, 0; preds, targets = [], []
     with torch.no_grad():
         for x, y in loader:
             x, y = x.to(DEVICE), y.to(DEVICE)
-            logits = model(x); losses.append(criterion(logits, y).item())
+            logits = model(x); bs = y.size(0)
+            total_loss += criterion(logits, y).item() * bs; total_n += bs
             preds.extend(logits.argmax(1).cpu().tolist()); targets.extend(y.cpu().tolist())
-    return {"loss": float(np.mean(losses)),
+    return {"loss": float(total_loss / total_n),
             "accuracy": float(accuracy_score(targets, preds)),
             "macro_f1": float(f1_score(targets, preds, average="macro", zero_division=0)),
             "report": classification_report(targets, preds, labels=[0,1,2],
@@ -229,11 +232,14 @@ def train(model, tr_dl, vl_dl, te_dl):
 
     best_f1, best_state, best_ep, history = -1.0, None, -1, []
     epochs_no_improve = 0
-    prefix = args.out.replace(".json", "")
+    out_dir = os.path.dirname(args.out)
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    prefix = args.out[:-5] if args.out.endswith(".json") else args.out
     print(f"\n{'='*65}\nSAL | {NORM} | K_INDEX={K_INDEX} (k={K_RAW[K_INDEX]} raw) | lr={args.lr} | N_FEATS={N_FEATS}")
     print(f"Params: {sum(p.numel() for p in model.parameters()):,}\n{'='*65}")
     for ep in range(1, args.epochs+1):
         t0 = datetime.now(); model.train(); tl = tc = tn = 0
+        _lr = opt.param_groups[0]["lr"]
         for x, y in tr_dl:
             x, y = x.to(DEVICE), y.to(DEVICE)
             opt.zero_grad(set_to_none=True); logits = model(x); loss = crit(logits, y)
@@ -251,9 +257,9 @@ def train(model, tr_dl, vl_dl, te_dl):
         else:
             epochs_no_improve += 1
         history.append({"epoch":ep,"train_loss":tl/tn,"train_acc":tc/tn,
-                         "val_loss":vm["loss"],"val_acc":vm["accuracy"],"val_f1":vm["macro_f1"],"lr":sched.get_last_lr()[0]})
+                         "val_loss":vm["loss"],"val_acc":vm["accuracy"],"val_f1":vm["macro_f1"],"lr":_lr})
         print(f"Ep {ep:03d} | loss={tl/tn:.4f} acc={tc/tn:.4f} | val_acc={vm['accuracy']:.4f} "
-              f"val_f1={vm['macro_f1']:.4f} lr={sched.get_last_lr()[0]:.2e} {'*' if is_best else ''} | {datetime.now()-t0}", flush=True)
+              f"val_f1={vm['macro_f1']:.4f} lr={_lr:.2e} {'*' if is_best else ''} | {datetime.now()-t0}", flush=True)
         if epochs_no_improve >= args.patience:
             print(f"Early stopping at ep {ep}: no val F1 improvement for {args.patience} epochs (best ep {best_ep}, val F1={best_f1:.4f})", flush=True)
             break
@@ -268,7 +274,9 @@ def main():
     tr_dl, vl_dl, te_dl = make_loaders(tr, vl, tests)
     model = SAL().to(DEVICE)
     history, best_ep, best_f1, tm, best_state = train(model, tr_dl, vl_dl, te_dl)
-    prefix = args.out.replace(".json","")
+    out_dir = os.path.dirname(args.out)
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    prefix = args.out[:-5] if args.out.endswith(".json") else args.out
     results = {"model":"SAL","norm":NORM,"k_index":K_INDEX,"k_raw":K_RAW[K_INDEX],"variant":args.variant,"fusion":None,"n_feats":N_FEATS,"n_params":sum(p.numel() for p in model.parameters()),
                "protocol":"CF_7 train/val (embargo=100), Test CF_7+CF_8+CF_9 (3-day, paper Setup 2)",
                "note":"SAL, unified across norms",

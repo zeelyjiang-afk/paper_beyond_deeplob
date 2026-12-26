@@ -24,7 +24,7 @@ Place `BenchmarkDatasets.zip` in this directory, or pass its location through `D
 
 - Input: 100 consecutive FI-2010 representations, 144 features.
 - Development file: cumulative CF_7, days 1-7.
-- Split: first 80% of CF_7 samples for training; remaining samples for validation after an embargo of 100 samples, or 99 samples for the two PVSLOB configurations.
+- Split: first 80% of CF_7 samples for training; remaining samples for validation after an embargo of 100 samples (all scripts now default to 100; pass `--embargo 99` to `pvslob.py` or `pvslob_cross_attention.py` to reproduce the legacy paper split).
 - Test: days 8, 9, and 10, windowed separately by day, giving 139,290 test windows.
 - Horizons: `k = 10, 50, 100`, corresponding to label indices `0, 3, 4`.
 - Seeds: `42, 1, 2`.

@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+results/
+results_ashare/
+*.pt
+*.parquet
+data/*
+!data/ashare_5stocks_20d_40f.npz
+!data/ashare_5stocks_20d_40f_meta.json
